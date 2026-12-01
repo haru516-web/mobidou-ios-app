@@ -20,7 +20,7 @@ import { syncWidget } from './src/services/widgetSync';
 import { hasStarter, ownsMobby, ticketCount } from './src/services/gacha';
 import { DEV_UNLOCK_ALL } from './src/services/devUnlock';
 import { GachaScreen } from './src/components/GachaScreen';
-import { buyPlan, buyPulls, drawPaidTickets, PLUS_PRODUCT, PULL_PRODUCTS, purchaseFollowUp, recoverPaidDraws, restorePurchases as restoreFromStore, setAgeGroup, settleCredits, settlePaidDraws, type AgeGroup, type BuyOutcome, type FollowUp, type PullProductId } from './src/services/purchase';
+import { buyPlan, buyPulls, drawPaidTickets, PLUS_PRODUCT, PULL_PRODUCTS, purchaseFollowUp, recoverPaidDraws, restoreMessage, restorePurchases as restoreFromStore, setAgeGroup, settleCredits, settlePaidDraws, type AgeGroup, type BuyOutcome, type FollowUp, type PullProductId } from './src/services/purchase';
 import { createAppStore } from './src/services/appStore';
 import { friendCodeFromUrl } from './src/services/friends';
 import { isAppleLinked, linkApple, restoreWithApple } from './src/services/appleAccount';
@@ -277,22 +277,12 @@ function Main({ fontsReady }: { fontsReady: boolean }) {
     const plan = await fetchPlan().catch(() => null);
     if (plan) journey.setKeychainPlan(plan);
   };
-  /** Settings > restore: finish anything left unfinished, then take the server's balance and plan. */
+  /** "Restore purchases" in the shop and in settings: check the App Store's purchases, then take the server's balance and plan. */
   const restorePurchases = async () => {
     const outcome = await restoreFromStore(appStore).catch(() => ({ kind: 'offline' } as const));
     if (outcome.kind === 'done' && outcome.wallet) applyWallet(outcome.wallet);
     await refreshPlan();
-    const wallet = outcome.kind === 'done' ? outcome.wallet : null;
-    // A purchase made under an earlier anonymous account cannot be moved here by "restore"; say so rather than claim it worked.
-    if (outcome.kind === 'done' && outcome.otherAccount > 0 && outcome.credited === 0) {
-      Alert.alert('購入の復元', '見つかった購入は、以前に使っていた別のアカウントのものでした。設定の「アカウント管理」でAppleにサインインして、以前の記録を引き継ぐと、契約中のプランと木札を戻せます。');
-      return;
-    }
-    if (outcome.kind === 'done' && outcome.credited === 0 && outcome.failed === 0 && wallet) {
-      Alert.alert('購入の復元', '復元できる購入は、見つかりませんでした。契約中のプランがある場合は、同じApple IDで、アカウントを引き継いでください。');
-      return;
-    }
-    Alert.alert('購入の復元', wallet ? '購入の情報を確認しました。契約中のプランと木札は、この端末に反映されています。' : 'サーバーにつながりませんでした。電波のよいところで、もう一度お試しください。');
+    Alert.alert('購入の復元', restoreMessage(outcome));
   };
   const purchasing = useRef(false);
   /** When the purchase now under way began, so a purchase stuck for minutes can be let go of. */
@@ -1434,7 +1424,7 @@ function Main({ fontsReady }: { fontsReady: boolean }) {
     </Modal>
 
     <CollectionSpace visible={spaceOpen} shrines={inEventCollection ? EVENT_SHRINES : COLLECTION_SHRINES} rewardIds={inEventCollection ? eventOwnedIds : collectionRewardIds} special={inEventCollection ? eventSpecial : journey.special} mobbies={spaceMobbies} guided={worldGuideDue} onGuideDone={finishWorldGuide} onClose={() => setSpaceOpen(false)} />
-    <SettingsModal visible={settings && !accountPage} accountOpen={!!accountPage} journey={journey} onShow={() => setOverlayBusy(true)} onDismiss={() => setOverlayBusy(false)} onClose={() => { setSettings(false); setAccountPage(null); }} onOpenAccount={() => setAccountPage('manage')} onToggleDemo={() => { journey.enter(!data.demo); setSettings(false); move('home'); }} gacha={hasStarter(data.mobbies)} onStartTour={selection => { setSettings(false); setTourRequest(selection); }} appleLinked={appleLinked} />
+    <SettingsModal visible={settings && !accountPage} accountOpen={!!accountPage} journey={journey} onShow={() => setOverlayBusy(true)} onDismiss={() => setOverlayBusy(false)} onClose={() => { setSettings(false); setAccountPage(null); }} onOpenAccount={() => setAccountPage('manage')} onToggleDemo={() => { journey.enter(!data.demo); setSettings(false); move('home'); }} gacha={hasStarter(data.mobbies)} onStartTour={selection => { setSettings(false); setTourRequest(selection); }} appleLinked={appleLinked} onRestore={restorePurchases} />
 
 
 

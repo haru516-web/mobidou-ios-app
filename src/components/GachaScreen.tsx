@@ -106,7 +106,7 @@ type Props = {
   /** Start a purchase from the shop tab; without it the shop's buttons are inactive. */
   onBuy?: (product: ShopProduct) => void;
   /** Restore purchases (shown in the shop). */
-  onRestore?: () => void;
+  onRestore?: () => void | Promise<void>;
   /** The App Store's own price text for the shop's products. */
   priceLabels?: Partial<Record<'pull1' | 'pull5' | 'plus', string>>;
   /** The plus plan is running (the shop shows it as active instead of offering it). */

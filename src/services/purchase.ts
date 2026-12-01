@@ -88,6 +88,8 @@ export interface PurchaseStore {
   unfinished(): Promise<PurchasedItem[]>;
   /** The price the App Store shows for each product id, in the shopper's currency (for example "¥300"). Empty when it cannot be read. */
   prices?(): Promise<Record<string, string>>;
+  /** Have the App Store refresh this Apple ID's purchases. It may ask for a sign-in, so only for a restore the player asked for. */
+  sync?(): Promise<void>;
 }
 export type Reply = { status: number; data: Record<string, unknown> | null } | null;
 export interface PurchaseApi {
@@ -216,16 +218,21 @@ export async function settleCredits(store: PurchaseStore | null, api: PurchaseAp
 /** What a restore found: purchases of this account credited, ones that belong to another (earlier) account, and ones that failed. */
 export type RestoreOutcome =
   | { kind: 'offline' }
-  | { kind: 'done'; wallet: Wallet | null; credited: number; otherAccount: number; failed: number };
+  /** `storeFailed`: the App Store could not be asked, or only in part. */
+  | { kind: 'done'; wallet: Wallet | null; credited: number; otherAccount: number; failed: number; storeFailed: boolean };
 
 /**
- * Settings > restore. Each purchase the App Store still lists for this Apple ID is checked with the server. A purchase made
- * under an earlier anonymous account (the app was reinstalled and not signed in with Apple) is not this account's, so it is
+ * The "restore purchases" button (shop and settings). The App Store is asked to refresh first, then each purchase it still
+ * lists for this Apple ID is checked with the server. A purchase made under an earlier anonymous account (the app was reinstalled and not signed in with Apple) is not this account's, so it is
  * reported as such instead of being counted as restored.
  */
 export async function restorePurchases(store: PurchaseStore | null, api: PurchaseApi = serverApi): Promise<RestoreOutcome> {
   const known = new Set<string>([...Object.values(PULL_PRODUCTS).map(product => product.sku), PLUS_PRODUCT.sku]);
-  const items = store ? (await store.unfinished().catch(() => [] as PurchasedItem[])).filter(item => known.has(item.sku)) : [];
+  let storeFailed = false;
+  const noteFailure = () => { storeFailed = true; };
+  // A refresh that fails (or a sign-in that is closed) does not stop the check: what this device already knows is still looked at.
+  await store?.sync?.().catch(noteFailure);
+  const items = store ? (await store.unfinished().catch(() => { noteFailure(); return [] as PurchasedItem[]; })).filter(item => known.has(item.sku)) : [];
   let credited = 0, otherAccount = 0, failed = 0;
   for (const item of items) {
     const reply = await api.post('/purchases/verify', { signedTransactionInfo: item.jws });
@@ -236,7 +243,20 @@ export async function restorePurchases(store: PurchaseStore | null, api: Purchas
   }
   const wallet = await fetchWallet(api);
   if (wallet === null && items.length === 0) return { kind: 'offline' };
-  return { kind: 'done', wallet, credited, otherAccount, failed };
+  return { kind: 'done', wallet, credited, otherAccount, failed, storeFailed };
+}
+
+/** What the screen says once a restore has ended. Every ending says something, so the button never seems to do nothing. */
+export function restoreMessage(outcome: RestoreOutcome): string {
+  const offline = 'サーバーにつながりませんでした。電波のよいところで、もう一度お試しください。';
+  if (outcome.kind === 'offline') return offline;
+  // A purchase made under an earlier anonymous account cannot be moved here by "restore"; say so rather than claim it worked.
+  if (outcome.otherAccount > 0 && outcome.credited === 0) return '見つかった購入は、以前に使っていた別のアカウントのものでした。設定の「アカウント管理」でAppleにサインインして、以前の記録を引き継ぐと、契約中のプランと木札を戻せます。';
+  if (!outcome.wallet) return offline;
+  if (outcome.credited > 0) return '購入の情報を確認しました。契約中のプランと木札は、この端末に反映されています。';
+  if (outcome.failed > 0) return '見つかった購入を確認できませんでした。時間をおいて、もう一度お試しください。';
+  if (outcome.storeFailed) return 'App Storeで購入の情報を確認できませんでした。App Storeにサインインしているかを確認して、もう一度お試しください。';
+  return '復元できる購入は、見つかりませんでした。契約中のプランがある場合は、同じApple IDで、アカウントを引き継いでください。';
 }
 
 export type PaidDraw = {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buyPlan, buyPulls, drawPaidTickets, fetchLimits, fetchPaidTickets, purchaseFollowUp, recoverPaidDraws, restorePurchases, setAgeGroup, setPendingDrawStore, settleCredits, settlePaidDraws, type PurchaseApi, type PurchasedItem, type PurchaseStore, type Reply } from '../src/services/purchase.ts';
+import { buyPlan, buyPulls, drawPaidTickets, fetchLimits, fetchPaidTickets, purchaseFollowUp, recoverPaidDraws, restoreMessage, restorePurchases, setAgeGroup, setPendingDrawStore, settleCredits, settlePaidDraws, type PurchaseApi, type PurchasedItem, type PurchaseStore, type Reply } from '../src/services/purchase.ts';
 import { applyServerOps, applyServerPulls, emptyMobbyCollection, normalizeMobbyCollection, setPaidTickets, ticketCount } from '../src/services/gacha.ts';
 
 const SINGLE = 'jp.mobby.mobidou.gacha.single';
@@ -357,6 +357,39 @@ test('restore reports what it found: credited, belonging to an earlier account, 
 
   const offline = await restorePurchases(storeWith([item(plus, 'a')]), { account: async () => null, post: async () => null, get: async () => null });
   assert.equal(offline.kind, 'offline');
+});
+
+test('restore asks the App Store to refresh first, and says so when the store cannot be asked', async () => {
+  const api: PurchaseApi = { account: async () => ({ userId: 'user-1', secret: 's' }), post: async () => reply(200, { status: 'verified' }), get: async () => reply(200, { paid: 0, refundDebt: 0 }) };
+  const order: string[] = [];
+  const store: PurchaseStore = {
+    purchase: async () => 'cancelled',
+    sync: async () => { order.push('sync'); },
+    unfinished: async () => { order.push('list'); return []; },
+  };
+  const nothing = await restorePurchases(store, api);
+  assert.deepEqual(order, ['sync', 'list']);
+  assert.match(restoreMessage(nothing), /見つかりませんでした/);
+
+  const closed = await restorePurchases({ ...store, sync: async () => { throw new Error('cancelled'); } }, api);
+  assert.match(restoreMessage(closed), /App Storeで購入の情報を確認できませんでした/);
+
+  // A failed refresh still checks what the device already knows.
+  const known = await restorePurchases({
+    ...store,
+    sync: async () => { throw new Error('cancelled'); },
+    unfinished: async () => [{ sku: 'jp.mobby.mobidou.plus.monthly', jws: 'a', finish: async () => undefined }],
+  }, api);
+  assert.match(restoreMessage(known), /反映されています/);
+});
+
+test('every ending of a restore has its own words', () => {
+  const done = { kind: 'done' as const, wallet: { paid: 0, refundDebt: 0 }, credited: 0, otherAccount: 0, failed: 0, storeFailed: false };
+  assert.match(restoreMessage({ kind: 'offline' }), /サーバーにつながりません/);
+  assert.match(restoreMessage({ ...done, wallet: null }), /サーバーにつながりません/);
+  assert.match(restoreMessage({ ...done, otherAccount: 1 }), /別のアカウント/);
+  assert.match(restoreMessage({ ...done, failed: 1 }), /確認できませんでした/);
+  assert.match(restoreMessage({ ...done, credited: 1 }), /反映されています/);
 });
 
 test('a rate-limited draw keeps its operation id through retries until the stored result arrives', async () => {

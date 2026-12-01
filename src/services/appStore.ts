@@ -68,6 +68,11 @@ export function createAppStore(): PurchaseStore | null {
         return result;
       } catch { return {}; }
     },
+    async sync() {
+      await connect();
+      // Long enough for someone to type a password, if the App Store asks for one.
+      await withTimeout(iap.restorePurchases(), 120000, 'restorePurchases');
+    },
     async unfinished() {
       await connect();
       const purchases = await withTimeout(iap.getAvailablePurchases(), 10000, 'getAvailablePurchases');

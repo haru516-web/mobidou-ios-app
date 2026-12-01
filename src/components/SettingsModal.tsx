@@ -15,6 +15,7 @@ import { tourPickerSections, type TourSelection } from '../data/featureTour';
 import { WashiSwitch } from './WashiSwitch';
 import { PagedBody } from './PagedBody';
 import { Close, M, Meta } from './ModalParts';
+import { RestoreButton } from './RestoreButton';
 
 const SETTINGS_BACKGROUND = require('../../assets/ui-washi/settings/settings-bg.webp');
 
@@ -43,9 +44,10 @@ type Props = {
   onStartTour: (selection: TourSelection) => void;
   /** Whether this device is linked to an Apple ID (null: not known yet). */
   appleLinked?: boolean | null;
+  onRestore: () => void | Promise<void>;
 };
 
-export function SettingsModal({ visible, accountOpen, journey, onShow, onDismiss, onClose, onOpenAccount, onToggleDemo, gacha, onStartTour, appleLinked = null }: Props) {
+export function SettingsModal({ visible, accountOpen, journey, onShow, onDismiss, onClose, onOpenAccount, onToggleDemo, gacha, onStartTour, appleLinked = null, onRestore }: Props) {
   const { height: windowHeight } = useWindowDimensions();
   const { data } = journey;
   const audio = useAudioSettings();
@@ -87,6 +89,14 @@ export function SettingsModal({ visible, accountOpen, journey, onShow, onDismiss
             <Meta icon="person-circle-outline" text={appleLinked ? "Apple IDと連携済み · この端末にも保存" : "未ログイン · この端末に保存"} />
             <Text style={M.settingHelp}>{appleLinked ? "Apple IDとつながっています。機種変更のときは、新しい端末で同じApple IDでサインインすると引き継げます。" : "ログインやクラウド同期は未設定です。アカウント画面からログイン状況を確認し、別の端末へ記録を引き継げます。"}</Text>
             <Button title="アカウント管理" icon="person-circle-outline" onPress={onOpenAccount} />
+          </View>
+        </View>
+        <View key="purchases">
+          <Section title="購入の復元" />
+          <View style={S.card}>
+            <WashiArt />
+            <Text style={M.settingHelp}>契約中のプラスプランや、受け取りが終わっていない購入を、App Storeに確認して反映します。使い終わった木札は戻りません。</Text>
+            <RestoreButton onRestore={onRestore} />
           </View>
         </View>
         <View key="steps">

@@ -9,6 +9,7 @@ import { BRUSH, Button, SERIF } from '../components';
 import { SHOP_GROUPS, SHOP_PRODUCTS, type ShopProduct } from '../data/shop';
 import { GACHA_UI_ART, SHOP_PRODUCT_ART } from '../data/gachaUiArt';
 import { SlicedArt } from './SlicedArt';
+import { RestoreButton } from './RestoreButton';
 
 /** The ordinary miniature pass picture, the same one the pass balance on the home screen uses. */
 const WEEKLY_PASS_ART = require('../../assets/ui-round3/tickets/ticket-keychain-drop-v2.webp');
@@ -27,7 +28,7 @@ type Props = {
   /** The free weekly miniature pass shown under the plan: open to take, or already taken this week. */
   weeklyPass?: { available: boolean; onClaim: () => void };
   /** Restore purchases (required for subscriptions). */
-  onRestore?: () => void;
+  onRestore?: () => void | Promise<void>;
   /** The App Store's own price text for each product, which replaces the fixed one when it is known. */
   priceLabels?: Partial<Record<ShopProduct['id'], string>>;
 };
@@ -108,12 +109,11 @@ export function GachaShop({ onBuy, onRestore, refundDebt = 0, plusActive = false
     {refundDebt > 0 && <Text accessibilityLiveRegion="polite" style={S.debtNote}>返金があったため、木札{refundDebt}枚分は、次にご購入の木札から差し引かれます。差し引きが終わるまで、購入した木札は手元に増えません。</Text>}
     {enlargedView}
     {SHOP_GROUPS.map(item => item.kind === 'plan' && weeklyPass ? <React.Fragment key={item.kind}>{group(item)}{weekly(weeklyPass)}</React.Fragment> : group(item))}
+    {onRestore && <RestoreButton onRestore={onRestore} style={S.restore} />}
     <View style={S.notePlate}>
       <SlicedArt art={GACHA_UI_ART.shopCard} corner={22} />
       <Text style={S.fineprint}>プラスプランは月{priceLabels?.plus ?? '300円'}の自動更新です。お支払いはApple IDに請求され、期間の終了の24時間前までに解約しない限り、自動で更新されます。解約は、iPhoneの「設定」のApple ID、サブスクリプションからできます。</Text>
       <Text style={S.fineprint}>
-        {onRestore && <Text accessibilityRole="button" onPress={onRestore} style={S.underline}>購入を復元する</Text>}
-        {onRestore && '　/　'}
         <Text accessibilityRole="link" onPress={() => void Linking.openURL('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/').catch(() => undefined)} style={S.underline}>利用規約（Apple標準）</Text>
       </Text>
       <Text style={S.fineprint}>
@@ -146,6 +146,7 @@ const S = StyleSheet.create({
   activePlate: { minWidth: 84, minHeight: 44, paddingHorizontal: 18, justifyContent: 'center', alignItems: 'center' },
   active: { color: '#A54E42', fontFamily: BRUSH, fontSize: 14, letterSpacing: 1 },
   button: { minWidth: 84 },
+  restore: { alignSelf: 'center', minWidth: 220 },
   backdrop: { flex: 1, backgroundColor: '#000000B3', alignItems: 'center', justifyContent: 'center', padding: 20 },
   sheet: { width: '100%', maxWidth: 340, alignItems: 'center', gap: 10, paddingVertical: 22, paddingHorizontal: 22 },
   bigArt: { width: 220, height: 280 },
