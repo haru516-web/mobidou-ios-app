@@ -135,7 +135,7 @@ export function normalizeSaved(value: unknown): Saved {
     })),
     affection: Object.fromEntries(Object.entries(p.affection && typeof p.affection === 'object' ? p.affection : {}).filter(([key, count]) => isPetId(key) && Number.isFinite(count) && count >= 0)),
     dayLog: normalizeDayLog(p.dayLog),
-    ...(typeof p.weekSeen === 'string' && /^d{4}-d{2}-d{2}$/.test(p.weekSeen) ? { weekSeen: p.weekSeen } : {}),
+    ...(typeof p.weekSeen === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.weekSeen) ? { weekSeen: p.weekSeen } : {}),
     ...(isSyncMark(p.lastSync) ? { lastSync: { day: p.lastSync.day, steps: p.lastSync.steps } } : {}),
     omikujiDay: typeof p.omikujiDay === 'string' ? p.omikujiDay : null,
     omikujiPetId: isPetId(p.omikujiPetId) ? p.omikujiPetId : null,

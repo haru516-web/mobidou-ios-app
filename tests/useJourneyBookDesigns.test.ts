@@ -66,6 +66,14 @@ test('one malformed archived route is dropped without discarding the whole save'
   assert.deepEqual(Object.keys(saved.routes ?? {}), ['real:mountain']);
 });
 
+test('a closed weekly look-back stays closed after the save is loaded again', () => {
+  const fresh = { day: '2026-09-09', steps: 0, totalSteps: 0, dayStart: 0, rewards: [], pending: [] };
+  const save = { version: 1, onboarded: true, real: fresh, trial: fresh };
+  assert.equal(normalizeSaved({ ...save, weekSeen: '2026-10-05' }).weekSeen, '2026-10-05');
+  // Anything that is not a yyyy-mm-dd day is dropped.
+  for (const weekSeen of ['dddd-dd-dd', '2026-10-5', 20261005, undefined]) assert.equal(normalizeSaved({ ...save, weekSeen }).weekSeen, undefined);
+});
+
 test('transfer codes round-trip and reject a damaged or edited code', async () => {
   const { createTransferCode, readTransferData } = await import('../src/services/useJourney.ts');
   const fresh = { day: '2026-09-09', steps: 0, totalSteps: 0, dayStart: 0, rewards: [], pending: [] };
