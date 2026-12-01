@@ -33,7 +33,9 @@ export type BuyOutcome =
   /** This purchase would go over the monthly cap for the player's age group. */
   | { ok: false; reason: 'limit'; capYen: number; remainingYen: number }
   /** Purchases are paused for this account after repeated refunds of tickets that had been used. */
-  | { ok: false; reason: 'restricted' };
+  | { ok: false; reason: 'restricted' }
+  /** This Apple ID already has the plan under another account (the app was reinstalled): restoring moves it here. */
+  | { ok: false; reason: 'other_account' };
 
 export type AgeGroup = 'under16' | '16to19' | 'adult';
 export type Limits = { ageGroup: AgeGroup | null; capYen: number | null; remainingYen: number | null; restricted?: boolean };
@@ -70,6 +72,9 @@ export function purchaseFollowUp(outcome: BuyOutcome, showDetail = false): Follo
   }
   if (outcome.reason === 'limit') {
     return { kind: 'message', text: `今月の購入の上限（${outcome.capYen.toLocaleString('ja-JP')}円）まで、あと${outcome.remainingYen.toLocaleString('ja-JP')}円です。この商品は上限を超えるため、購入できません。\n上限は、毎月1日にリセットされます。` };
+  }
+  if (outcome.reason === 'other_account') {
+    return { kind: 'message', text: 'このApple Accountで契約中のプラスプランは、以前に使っていた別のアカウントのものです。「購入を復元する」を押すと、このアカウントに移せます。' };
   }
   const base = {
     cancelled: '',
@@ -147,7 +152,10 @@ export async function setAgeGroup(group: AgeGroup, api: PurchaseApi = serverApi)
   return ok(await api.post('/profile/age-group', { ageGroup: group }));
 }
 
-const verify = async (api: PurchaseApi, jws: string) => ok(await api.post('/purchases/verify', { signedTransactionInfo: jws }));
+const sendToVerify = (api: PurchaseApi, jws: string) => api.post('/purchases/verify', { signedTransactionInfo: jws });
+const verify = async (api: PurchaseApi, jws: string) => ok(await sendToVerify(api, jws));
+/** The server's answer for a running plan that another account has, which a restore can move to this one. */
+const heldElsewhere = (reply: Reply) => reply?.status === 403 && reply.data?.movable === true;
 
 /** `onStage` is told which step is under way (account, limits, store, verify, wallet), so a stall can be located. */
 export async function buyPulls(productId: PullProductId, store: PurchaseStore | null, api: PurchaseApi = serverApi, onStage?: (stage: string) => void): Promise<BuyOutcome> {
@@ -186,6 +194,12 @@ export async function buyPlan(store: PurchaseStore | null, api: PurchaseApi = se
   onStage?.('account');
   const account = await api.account();
   if (!account) return { ok: false, reason: 'offline' };
+  // The App Store does not sell a running plan twice. When this Apple ID's plan belongs to an earlier account, say how to
+  // get it back instead of opening a purchase sheet that cannot help.
+  const owned = await store.unfinished().catch(() => [] as PurchasedItem[]);
+  for (const item of owned.filter(purchase => purchase.sku === PLUS_PRODUCT.sku)) {
+    if (heldElsewhere(await sendToVerify(api, item.jws))) return { ok: false, reason: 'other_account' };
+  }
   onStage?.('limits');
   const limits = await fetchLimits(api);
   if (!limits) return { ok: false, reason: 'offline' };
@@ -197,7 +211,9 @@ export async function buyPlan(store: PurchaseStore | null, api: PurchaseApi = se
   try { bought = await store.purchase(PLUS_PRODUCT.sku, account.userId, 'subs'); } catch (error) { return { ok: false, reason: 'unavailable', detail: error instanceof Error ? error.message : String(error) }; }
   if (bought === 'cancelled') return { ok: false, reason: 'cancelled' };
   onStage?.('verify');
-  if (!(await verify(api, bought.jws))) return { ok: false, reason: 'verify_failed' };
+  const reply = await sendToVerify(api, bought.jws);
+  if (heldElsewhere(reply)) return { ok: false, reason: 'other_account' };
+  if (!ok(reply)) return { ok: false, reason: 'verify_failed' };
   await bought.finish().catch(() => undefined);
   onStage?.('wallet');
   return { ok: true, wallet: await fetchWallet(api), plan: await fetchPlan(api) };
@@ -215,16 +231,20 @@ export async function settleCredits(store: PurchaseStore | null, api: PurchaseAp
   return fetchWallet(api);
 }
 
-/** What a restore found: purchases of this account credited, ones that belong to another (earlier) account, and ones that failed. */
+/**
+ * What a restore found: purchases of this account credited (`moved` of them a plan brought over from another account), ones
+ * that belong to another (earlier) account, a plan that has been moved too often to move again, and ones that failed.
+ */
 export type RestoreOutcome =
   | { kind: 'offline' }
   /** `storeFailed`: the App Store could not be asked, or only in part. */
-  | { kind: 'done'; wallet: Wallet | null; credited: number; otherAccount: number; failed: number; storeFailed: boolean };
+  | { kind: 'done'; wallet: Wallet | null; credited: number; moved: number; otherAccount: number; moveLimited: number; failed: number; storeFailed: boolean };
 
 /**
  * The "restore purchases" button (shop and settings). The App Store is asked to refresh first, then each purchase it still
- * lists for this Apple ID is checked with the server. A purchase made under an earlier anonymous account (the app was reinstalled and not signed in with Apple) is not this account's, so it is
- * reported as such instead of being counted as restored.
+ * lists for this Apple ID is checked with the server. A purchase made under an earlier anonymous account (the app was
+ * reinstalled and not signed in with Apple) is not this account's: a running plan is moved here (only this button asks the
+ * server to do that), and anything else is reported as another account's instead of being counted as restored.
  */
 export async function restorePurchases(store: PurchaseStore | null, api: PurchaseApi = serverApi): Promise<RestoreOutcome> {
   const known = new Set<string>([...Object.values(PULL_PRODUCTS).map(product => product.sku), PLUS_PRODUCT.sku]);
@@ -233,30 +253,33 @@ export async function restorePurchases(store: PurchaseStore | null, api: Purchas
   // A refresh that fails (or a sign-in that is closed) does not stop the check: what this device already knows is still looked at.
   await store?.sync?.().catch(noteFailure);
   const items = store ? (await store.unfinished().catch(() => { noteFailure(); return [] as PurchasedItem[]; })).filter(item => known.has(item.sku)) : [];
-  let credited = 0, otherAccount = 0, failed = 0;
+  let credited = 0, moved = 0, otherAccount = 0, moveLimited = 0, failed = 0;
   for (const item of items) {
-    const reply = await api.post('/purchases/verify', { signedTransactionInfo: item.jws });
+    const reply = await api.post('/purchases/verify', { signedTransactionInfo: item.jws, restore: true });
     if (reply === null) return { kind: 'offline' };
-    if (ok(reply)) { credited += 1; await item.finish().catch(() => undefined); }
+    if (ok(reply)) { credited += 1; if (reply.data?.moved === true) moved += 1; await item.finish().catch(() => undefined); }
     else if (reply.status === 403 && reply.data?.error === 'app_account_token_mismatch') otherAccount += 1;
+    else if (reply.status === 429 && reply.data?.error === 'subscription_move_limited') moveLimited += 1;
     else failed += 1;
   }
   const wallet = await fetchWallet(api);
   if (wallet === null && items.length === 0) return { kind: 'offline' };
-  return { kind: 'done', wallet, credited, otherAccount, failed, storeFailed };
+  return { kind: 'done', wallet, credited, moved, otherAccount, moveLimited, failed, storeFailed };
 }
 
 /** What the screen says once a restore has ended. Every ending says something, so the button never seems to do nothing. */
 export function restoreMessage(outcome: RestoreOutcome): string {
   const offline = 'サーバーにつながりませんでした。電波のよいところで、もう一度お試しください。';
   if (outcome.kind === 'offline') return offline;
-  // A purchase made under an earlier anonymous account cannot be moved here by "restore"; say so rather than claim it worked.
-  if (outcome.otherAccount > 0 && outcome.credited === 0) return '見つかった購入は、以前に使っていた別のアカウントのものでした。設定の「アカウント管理」でAppleにサインインして、以前の記録を引き継ぐと、契約中のプランと木札を戻せます。';
+  if (outcome.moved > 0) return 'プラスプランを、このアカウントに移しました。以前のアカウントの木札や記録は移りません。いまの期間の毎月のプレミアム木札はつかず、次の更新分からつきます。';
+  if (outcome.moveLimited > 0) return 'プラスプランを別のアカウントに移せるのは、30日の間に2回までです。日をおいて、もう一度お試しください。';
+  // Bought 木札 of an earlier anonymous account cannot be moved here; say so rather than claim it worked.
+  if (outcome.otherAccount > 0 && outcome.credited === 0) return '見つかった購入は、以前に使っていた別のアカウントのもので、このアカウントには移せません。設定の「アカウント管理」でAppleにサインインして、以前の記録を引き継ぐと、そのアカウントの木札を戻せます。';
   if (!outcome.wallet) return offline;
   if (outcome.credited > 0) return '購入の情報を確認しました。契約中のプランと木札は、この端末に反映されています。';
   if (outcome.failed > 0) return '見つかった購入を確認できませんでした。時間をおいて、もう一度お試しください。';
   if (outcome.storeFailed) return 'App Storeで購入の情報を確認できませんでした。App Storeにサインインしているかを確認して、もう一度お試しください。';
-  return '復元できる購入は、見つかりませんでした。契約中のプランがある場合は、同じApple IDで、アカウントを引き継いでください。';
+  return '復元できる購入は、見つかりませんでした。契約中のプランがある場合は、購入に使ったApple IDで、App Storeにサインインしているかをご確認ください。';
 }
 
 export type PaidDraw = {

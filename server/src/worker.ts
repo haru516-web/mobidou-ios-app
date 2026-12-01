@@ -8,7 +8,7 @@ import { documentPageHtml, privacyPageHtml } from "./privacyPolicy.ts";
 import { handleAdmin } from "./admin.ts";
 import { SUPPORT_MARKDOWN, SUPPORT_TITLE } from "./supportPage.ts";
 import { LEGAL_MARKDOWN, LEGAL_NOTICE_TITLE } from "./legalNotice.ts";
-import type { AgeGroup, Env, EventRecord, EventTeamView, ExecutionContext, Gift, JoinRequestView, ProductDefinition, Store, User, VerifiedTransaction } from "./types.ts";
+import type { AgeGroup, Env, EventRecord, EventTeamView, ExecutionContext, Gift, JoinRequestView, ProductDefinition, Store, SubscriptionRef, User, VerifiedTransaction } from "./types.ts";
 
 /** Monthly spending caps in yen by self-declared age group, following the Japanese online-game industry guideline. null means no cap. */
 const MONTHLY_CAP_YEN: Record<AgeGroup, number | null> = { under16: 5000, "16to19": 10000, adult: null };
@@ -185,20 +185,46 @@ function configuredGifts(env: Env): Gift[] {
 
 /** A plan's billing period: remembered, and its monthly 木札 credited once (an expired period grants nothing). */
 /** The plan period a transaction opened, so a refund can end it. */
-function planOf(product: ProductDefinition | undefined, transaction: VerifiedTransaction): { name: string; periodStart: string } | undefined {
-  return product?.plan && transaction.expiresDate ? { name: product.plan, periodStart: new Date(transaction.purchaseDate).toISOString() } : undefined;
+function planOf(product: ProductDefinition | undefined, transaction: VerifiedTransaction): { name: string; periodStart: string; originalTransactionId?: string } | undefined {
+  return product?.plan && transaction.expiresDate ? { name: product.plan, periodStart: new Date(transaction.purchaseDate).toISOString(), originalTransactionId: transaction.originalTransactionId } : undefined;
+}
+
+// A subscription can be moved to another account twice in any 30 days (a return to the buying account is not counted).
+const SUBSCRIPTION_MOVE_WINDOW_MS = 30 * 86_400_000;
+
+/**
+ * Whose a transaction is. Normally the account written into it; a subscription that a restore has moved belongs to the
+ * account it was moved to, renewals included (they carry the buying account's id). `originalId` is set for subscriptions only.
+ */
+async function ownership(store: Store, transaction: VerifiedTransaction, product: ProductDefinition) {
+  const originalId = product.plan && transaction.expiresDate ? transaction.originalTransactionId : undefined;
+  const record = originalId ? await store.subscriptionOwner(originalId) : null;
+  const token = transaction.appAccountToken ?? record?.appAccountToken;
+  // A new purchase made under another account carries that account's id, so an older move does not apply to it.
+  const ownerId = record && record.appAccountToken === token ? record.userId : token;
+  return { originalId, record, token, ownerId };
 }
 
 // Two refunds that came after the tickets were spent, within half a year, stop further purchases.
 const REFUND_RESTRICT_COUNT = 2;
 const REFUND_RESTRICT_WINDOW_MS = 180 * 86_400_000;
 
-async function recordPlanPeriod(store: Store, userId: string, transaction: VerifiedTransaction, product: ProductDefinition, now: Date): Promise<void> {
+async function recordPlanPeriod(store: Store, userId: string, transaction: VerifiedTransaction, product: ProductDefinition, now: Date, subscription?: SubscriptionRef): Promise<void> {
   if (!product.plan || !transaction.expiresDate || transaction.revocationDate) return;
   // A refund can reach the server before the purchase does: its pull is not credited afterwards.
   if (await store.isRevoked(transaction.transactionId)) return;
   const expired = transaction.expiresDate <= now.getTime();
-  await store.recordPlanPeriod(userId, product.plan, new Date(transaction.purchaseDate).toISOString(), new Date(transaction.expiresDate).toISOString(), expired ? 0 : product.monthlyPulls ?? 0, transaction.transactionId);
+  await store.recordPlanPeriod(userId, product.plan, new Date(transaction.purchaseDate).toISOString(), new Date(transaction.expiresDate).toISOString(), expired ? 0 : product.monthlyPulls ?? 0, transaction.transactionId, subscription);
+}
+
+/** Record a verified purchase for its owner and credit what it brings. False when the purchase was already on record. */
+async function creditPurchase(store: Store, userId: string, transaction: VerifiedTransaction, product: ProductDefinition, now: Date, owned: Awaited<ReturnType<typeof ownership>>, justMoved = false): Promise<boolean> {
+  const expired = !!transaction.expiresDate && transaction.expiresDate <= now.getTime();
+  const movedPeriod = justMoved || (!!owned.record && new Date(transaction.purchaseDate).toISOString() <= owned.record.movedPeriodStart);
+  const granted = await store.recordPurchase(userId, transaction, expired || movedPeriod ? { ...product, monthlyTickets: 0 } : product);
+  const subscription = owned.originalId && owned.token ? { originalTransactionId: owned.originalId, appAccountToken: owned.token } : undefined;
+  await recordPlanPeriod(store, userId, transaction, product, now, subscription);
+  return granted;
 }
 
 function requireString(value: unknown, code: string, maxLength = 160): string {
@@ -342,13 +368,12 @@ async function handle(request: Request, env: Env, store: Store, now = new Date()
       if (transaction.revocationDate || notification.notificationType === "REFUND" || notification.notificationType === "REVOKE") {
         const refunded = configuredProducts(env)[transaction.productId];
         await store.revokePurchase(transaction.transactionId, refunded?.paidPulls ?? 0, planOf(refunded, transaction));
-      } else if (transaction.appAccountToken && environmentAccepted(env, transaction)) {
-        const user = await store.user(transaction.appAccountToken);
+      } else if (environmentAccepted(env, transaction)) {
         const product = configuredProducts(env)[transaction.productId];
-        if (user && product) {
-          const activeProduct = transaction.expiresDate && transaction.expiresDate <= now.getTime() ? { ...product, monthlyTickets: 0 } : product;
-          await store.recordPurchase(user.id, transaction, activeProduct);
-          await recordPlanPeriod(store, user.id, transaction, product, now);
+        if (product) {
+          const owned = await ownership(store, transaction, product);
+          const user = owned.ownerId ? await store.user(owned.ownerId) : null;
+          if (user) await creditPurchase(store, user.id, transaction, product, now, owned);
         }
       }
     }
@@ -552,20 +577,31 @@ async function handle(request: Request, env: Env, store: Store, now = new Date()
     const product = configuredProducts(env)[transaction.productId];
     if (!product) throw new HttpError(400, "unknown_product");
     if (!environmentAccepted(env, transaction)) throw new HttpError(403, "environment_not_accepted");
-    if (!transaction.appAccountToken) throw new HttpError(400, "missing_app_account_token");
-    if (transaction.appAccountToken !== userId) throw new HttpError(403, "app_account_token_mismatch");
+    const owned = await ownership(store, transaction, product);
+    if (!owned.ownerId) throw new HttpError(400, "missing_app_account_token");
+    let moved = false;
+    if (owned.ownerId !== userId) {
+      // Only a running subscription can come to another account. Bought 木札 never do.
+      const movable = !!owned.originalId && !!owned.token && !!transaction.expiresDate && transaction.expiresDate > now.getTime() &&
+        !transaction.revocationDate && !(await store.isRevoked(transaction.transactionId));
+      if (!movable) throw new HttpError(403, "app_account_token_mismatch");
+      // Only the restore button moves it: if the check at launch moved it too, two devices would keep taking it from each other.
+      if (input.restore !== true) return json({ error: "app_account_token_mismatch", movable: true }, 403);
+      moved = await store.moveSubscription({
+        originalTransactionId: owned.originalId as string, appAccountToken: owned.token as string, userId, plan: product.plan as string,
+        periodStart: new Date(transaction.purchaseDate).toISOString(), transactionId: transaction.transactionId,
+        now: now.toISOString(), limitSince: new Date(now.getTime() - SUBSCRIPTION_MOVE_WINDOW_MS).toISOString()
+      });
+      if (!moved) throw new HttpError(429, "subscription_move_limited");
+    }
     if (transaction.revocationDate) {
       await store.revokePurchase(transaction.transactionId, product.paidPulls ?? 0, planOf(product, transaction));
       return json({ status: "revoked" });
     }
     // A refund that arrived first is remembered: the older, still validly signed purchase credits nothing.
     if (await store.isRevoked(transaction.transactionId)) return json({ status: "revoked" });
-    const effectiveProduct = transaction.expiresDate && transaction.expiresDate <= now.getTime()
-      ? { ...product, monthlyTickets: 0 }
-      : product;
-    const granted = await store.recordPurchase(userId, transaction, effectiveProduct);
-    await recordPlanPeriod(store, userId, transaction, product, now);
-    return json({ status: granted ? "verified" : "already_processed" });
+    const granted = await creditPurchase(store, userId, transaction, product, now, owned, moved);
+    return json({ status: granted ? "verified" : "already_processed", ...(moved ? { moved: true } : {}) });
   }
 
   if (method === "POST" && path === "/tickets/consume") {

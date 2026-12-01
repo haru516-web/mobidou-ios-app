@@ -384,12 +384,57 @@ test('restore asks the App Store to refresh first, and says so when the store ca
 });
 
 test('every ending of a restore has its own words', () => {
-  const done = { kind: 'done' as const, wallet: { paid: 0, refundDebt: 0 }, credited: 0, otherAccount: 0, failed: 0, storeFailed: false };
+  const done = { kind: 'done' as const, wallet: { paid: 0, refundDebt: 0 }, credited: 0, moved: 0, otherAccount: 0, moveLimited: 0, failed: 0, storeFailed: false };
   assert.match(restoreMessage({ kind: 'offline' }), /サーバーにつながりません/);
   assert.match(restoreMessage({ ...done, wallet: null }), /サーバーにつながりません/);
   assert.match(restoreMessage({ ...done, otherAccount: 1 }), /別のアカウント/);
   assert.match(restoreMessage({ ...done, failed: 1 }), /確認できませんでした/);
   assert.match(restoreMessage({ ...done, credited: 1 }), /反映されています/);
+  assert.match(restoreMessage({ ...done, credited: 1, moved: 1, otherAccount: 1 }), /このアカウントに移しました/);
+  assert.match(restoreMessage({ ...done, credited: 1, moveLimited: 1 }), /30日の間に2回まで/);
+});
+
+const PLUS = 'jp.mobby.mobidou.plus.monthly';
+
+test('only the restore button asks the server to move a plan, and a moved or refused move is reported', async () => {
+  const sent: unknown[] = [];
+  const answering = (answer: Reply): PurchaseApi => ({
+    account: async () => ({ userId: 'user-2', secret: 's' }),
+    post: async (_path, body) => { sent.push(body); return answer; },
+    get: async () => reply(200, { paid: 0, refundDebt: 0 }),
+  });
+  const store: PurchaseStore = { purchase: async () => 'cancelled', unfinished: async () => [{ sku: PLUS, jws: 'jws-plan', finish: async () => undefined }] };
+
+  const moved = await restorePurchases(store, answering(reply(200, { status: 'already_processed', moved: true })));
+  assert.deepEqual(sent, [{ signedTransactionInfo: 'jws-plan', restore: true }]);
+  assert.deepEqual(moved.kind === 'done' && [moved.credited, moved.moved], [1, 1]);
+
+  const limited = await restorePurchases(store, answering(reply(429, { error: 'subscription_move_limited' })));
+  assert.deepEqual(limited.kind === 'done' && [limited.credited, limited.moveLimited, limited.failed], [0, 1, 0]);
+  const busy = await restorePurchases(store, answering(reply(429, { error: 'rate_limited' })));
+  assert.deepEqual(busy.kind === 'done' && [busy.moveLimited, busy.failed], [0, 1]);
+
+  sent.length = 0;
+  await settleCredits(store, answering(reply(403, { error: 'app_account_token_mismatch', movable: true })));
+  assert.deepEqual(sent, [{ signedTransactionInfo: 'jws-plan' }]);
+});
+
+test('subscribing while another account has this Apple ID\'s plan points to restore, before or after the store', async () => {
+  const held = reply(403, { error: 'app_account_token_mismatch', movable: true });
+  const before = fakeApi({ '/purchases/verify': () => held });
+  let opened = 0;
+  const already: PurchaseStore = { purchase: async () => { opened += 1; return 'cancelled'; }, unfinished: async () => [{ sku: PLUS, jws: 'jws-old', finish: async () => undefined }] };
+  const outcome = await buyPlan(already, before.api);
+  assert.deepEqual(outcome, { ok: false, reason: 'other_account' });
+  assert.equal(opened, 0);
+  const followUp = purchaseFollowUp(outcome);
+  assert.match(followUp.kind === 'message' ? followUp.text : '', /購入を復元する/);
+
+  let finished = 0;
+  const handedBack: PurchaseStore = { purchase: async sku => ({ sku, jws: 'jws-old', finish: async () => { finished += 1; } }), unfinished: async () => [] };
+  const after = fakeApi({ '/purchases/verify': () => held });
+  assert.deepEqual(await buyPlan(handedBack, after.api), { ok: false, reason: 'other_account' });
+  assert.equal(finished, 0);
 });
 
 test('a rate-limited draw keeps its operation id through retries until the stored result arrives', async () => {

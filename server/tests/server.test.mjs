@@ -1,4 +1,7 @@
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { D1Store } from "../src/store.ts";
+import { SQLiteD1 } from "./sqliteD1.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
@@ -64,6 +67,7 @@ class MemoryStore {
     this.tickets.push({ userId, amount, reason: "monthly_subscription", ref, periodEnd });
     return true;
   }
+  async subscriptionOwner() { return null; }
   revokedIds = new Set();
   async isRevoked(transactionId) { return this.revokedIds.has(transactionId); }
   pushRows = new Map();
@@ -1875,4 +1879,201 @@ test("an announcement goes to every device that wants notifications, once per co
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+/*
+ * Restoring a subscription after a reinstall: the plan moves to the new account. These run against the real D1Store (over
+ * SQLite), with the table made by the migration, so the statements themselves are what is tested.
+ */
+const DAY = 86_400_000;
+
+async function subscriptionWorld() {
+  const database = new DatabaseSync(":memory:");
+  database.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  database.exec("DROP TABLE subscription_owners");
+  database.exec(readFileSync(new URL("../migrations/0014_subscription_owners.sql", import.meta.url), "utf8"));
+  const store = new D1Store(new SQLiteD1(database));
+  const root = await selfSignedTestRoot();
+  const testEnv = { ...env, APPLE_ROOT_CERTIFICATES: root.pem };
+  const started = Date.now() - 60_000;
+  let people = 0;
+  const send = async (path, { account, body, now = new Date() } = {}) => {
+    const headers = { "content-type": "application/json", "CF-Connecting-IP": `10.0.0.${people}`, ...(account ? { authorization: `Bearer ${account.userId}.${account.secret}` } : {}) };
+    const response = await handleWithStore(new Request(`https://server.test${path}`, body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) }), testEnv, store, now);
+    return { status: response.status, data: response.status === 204 ? null : await response.json() };
+  };
+  const world = {
+    database,
+    store,
+    send,
+    started,
+    async join() { people += 1; return (await send("/auth/register", { body: {} })).data; },
+    /** A signed plan period bought by `buyer`: one month from `started` unless told otherwise. */
+    period: (buyer, id, overrides = {}) => signedTransaction(root, { transactionId: id, originalTransactionId: "sub-1", productId: "plus.pulls", appAccountToken: buyer.userId, purchaseDate: started, expiresDate: started + 90 * DAY, ...overrides }),
+    verify: (account, jws, restore, now) => send("/purchases/verify", { account, body: { signedTransactionInfo: jws, ...(restore ? { restore: true } : {}) }, now }),
+    async notify(type, transaction) {
+      const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+      const input = `${encode({ alg: "ES256", x5c: root.x5c })}.${encode({ notificationType: type, data: { bundleId: testEnv.APPLE_BUNDLE_ID, signedTransactionInfo: transaction } })}`;
+      const signature = Buffer.from(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, root.pair.privateKey, Buffer.from(input))).toString("base64url");
+      assert.equal((await send("/apple/notifications", { body: { signedPayload: `${input}.${signature}` } })).status, 204);
+    },
+    async has(account) {
+      const plan = (await send("/plan", { account })).data.plan;
+      return [plan, (await store.wallet(account.userId)).paid];
+    },
+    async remove(account) { assert.equal((await send("/account/delete", { account, body: { confirm: "delete" } })).status, 200); },
+  };
+  return world;
+}
+
+test("restoring after a reinstall moves the running plan, but not its 木札, and only when the restore button asks", async () => {
+  const world = await subscriptionWorld();
+  const [old, fresh] = [await world.join(), await world.join()];
+  const jws = await world.period(old, "p1");
+  assert.equal((await world.verify(old, jws)).data.status, "verified");
+  assert.deepEqual(await world.has(old), ["plus", 1]);
+
+  // The check made at launch changes nothing, and says the plan could be restored.
+  const atLaunch = await world.verify(fresh, jws);
+  assert.deepEqual([atLaunch.status, atLaunch.data], [403, { error: "app_account_token_mismatch", movable: true }]);
+  assert.deepEqual(await world.has(old), ["plus", 1]);
+  assert.deepEqual(await world.has(fresh), ["none", 0]);
+
+  const restored = await world.verify(fresh, jws, true);
+  assert.deepEqual([restored.status, restored.data.moved], [200, true]);
+  assert.deepEqual(await world.has(fresh), ["plus", 0]);
+  assert.deepEqual(await world.has(old), ["none", 1]);
+
+  // Sent again, by either account's launch check, nothing changes; the account that lost it cannot get it back that way.
+  assert.deepEqual((await world.verify(fresh, jws)).data, { status: "already_processed" });
+  assert.deepEqual((await world.verify(fresh, jws, true)).data, { status: "already_processed" });
+  assert.equal((await world.verify(old, jws)).status, 403);
+  assert.deepEqual(await world.has(fresh), ["plus", 0]);
+  assert.deepEqual(await world.has(old), ["none", 1]);
+});
+
+test("after a move, App Store notifications and renewals go to the new account", async () => {
+  const world = await subscriptionWorld();
+  const [old, fresh] = [await world.join(), await world.join()];
+  const first = await world.period(old, "p1", { expiresDate: world.started + 30_000 + DAY });
+  await world.verify(old, first);
+  await world.verify(fresh, first, true);
+  // A notification about the period that was moved credits no one again.
+  await world.notify("DID_CHANGE_RENEWAL_STATUS", first);
+  assert.deepEqual(await world.has(fresh), ["plus", 0]);
+  assert.deepEqual(await world.has(old), ["none", 1]);
+  // The renewal still carries the buying account's id.
+  const renewal = await world.period(old, "p2", { purchaseDate: world.started + 1000 });
+  await world.notify("DID_RENEW", renewal);
+  assert.deepEqual(await world.has(fresh), ["plus", 1]);
+  assert.deepEqual(await world.has(old), ["none", 1]);
+  assert.equal((await world.verify(fresh, renewal)).data.status, "already_processed");
+  assert.deepEqual(await world.has(fresh), ["plus", 1]);
+});
+
+test("a subscription moves at most twice in 30 days, and going back to the buying account is always allowed", async () => {
+  const world = await subscriptionWorld();
+  const [buyer, b, c, d] = [await world.join(), await world.join(), await world.join(), await world.join()];
+  const jws = await world.period(buyer, "p1");
+  await world.verify(buyer, jws);
+  assert.equal((await world.verify(b, jws, true)).status, 200);
+  assert.equal((await world.verify(c, jws, true)).status, 200);
+  const refused = await world.verify(d, jws, true);
+  assert.deepEqual([refused.status, refused.data.error], [429, "subscription_move_limited"]);
+  assert.deepEqual([(await world.has(c))[0], (await world.has(d))[0]], ["plus", "none"]);
+  assert.equal((await world.verify(buyer, jws, true)).status, 200);
+  assert.deepEqual([(await world.has(buyer))[0], (await world.has(c))[0]], ["plus", "none"]);
+  assert.equal((await world.verify(d, jws, true)).status, 429);
+  // The window slides: 31 days after the earlier of the two counted moves, another is allowed.
+  assert.equal((await world.verify(d, jws, true, new Date(Date.now() + 31 * DAY))).status, 200);
+  assert.equal(world.database.prepare("SELECT COUNT(*) AS n FROM subscription_owners").get().n, 1);
+});
+
+test("deleting the account and restoring again never hands out the same period's 木札 twice", async () => {
+  const world = await subscriptionWorld();
+  const [buyer, second, third] = [await world.join(), await world.join(), await world.join()];
+  const jws = await world.period(buyer, "p1");
+  await world.verify(buyer, jws);
+  await world.remove(buyer);
+  assert.equal((await world.verify(second, jws, true)).status, 200);
+  assert.deepEqual(await world.has(second), ["plus", 0]);
+  await world.remove(second);
+  assert.equal((await world.verify(third, jws, true)).status, 200);
+  assert.deepEqual(await world.has(third), ["plus", 0]);
+  // With the owner gone, a notification credits no one.
+  await world.remove(third);
+  await world.notify("DID_RENEW", await world.period(buyer, "p2", { purchaseDate: world.started + 1000 }));
+  assert.equal(world.database.prepare("SELECT COUNT(*) AS n FROM entitlements").get().n, 0);
+});
+
+test("a renewal the previous account already received is not credited again after a move", async () => {
+  const world = await subscriptionWorld();
+  const [buyer, fresh] = [await world.join(), await world.join()];
+  const first = await world.period(buyer, "p1", { expiresDate: world.started + 2 * DAY });
+  const next = await world.period(buyer, "p2", { purchaseDate: world.started + 2 * DAY, expiresDate: world.started + 32 * DAY });
+  await world.verify(buyer, first);
+  await world.notify("DID_RENEW", next);
+  assert.equal((await world.store.wallet(buyer.userId)).paid, 2);
+  await world.verify(fresh, first, true);
+  assert.equal((await world.has(buyer))[0], "none");
+  await world.remove(buyer);
+  const later = new Date(world.started + 3 * DAY);
+  assert.equal((await world.verify(fresh, next, false, later)).status, 200);
+  assert.equal((await world.store.wallet(fresh.userId)).paid, 0);
+  assert.equal(await world.store.activePlan(fresh.userId, later.toISOString()), "plus");
+});
+
+test("a plan that grants tickets does not grant them again to the account it moves to", async () => {
+  const world = await subscriptionWorld();
+  const [buyer, fresh] = [await world.join(), await world.join()];
+  const jws = await world.period(buyer, "t1", { productId: "plus.monthly" });
+  await world.verify(buyer, jws);
+  await world.remove(buyer);
+  assert.equal((await world.verify(fresh, jws, true)).status, 200);
+  assert.equal(await world.store.ticketBalance(fresh.userId), 0);
+});
+
+test("bought 木札, ended plans and refunded plans never move", async () => {
+  const world = await subscriptionWorld();
+  const [buyer, fresh] = [await world.join(), await world.join()];
+  const tickets = await world.period(buyer, "k1", { productId: "gacha.ticket", originalTransactionId: "k1", expiresDate: undefined });
+  const ended = await world.period(buyer, "e1", { originalTransactionId: "sub-ended", purchaseDate: world.started - 60 * DAY, expiresDate: world.started - 30 * DAY });
+  const refunded = await world.period(buyer, "r1", { originalTransactionId: "sub-refunded" });
+  await world.verify(buyer, tickets);
+  await world.notify("REFUND", refunded);
+  for (const jws of [tickets, ended, refunded]) {
+    const reply = await world.verify(fresh, jws, true);
+    assert.deepEqual([reply.status, reply.data], [403, { error: "app_account_token_mismatch" }]);
+  }
+  assert.deepEqual(await world.has(fresh), ["none", 0]);
+  assert.equal((await world.store.wallet(buyer.userId)).paid, 1);
+});
+
+test("a refund after a move ends the plan where it now is, and takes back the 木札 from whoever received them", async () => {
+  const world = await subscriptionWorld();
+  const [buyer, fresh] = [await world.join(), await world.join()];
+  const first = await world.period(buyer, "p1");
+  await world.verify(buyer, first);
+  await world.verify(fresh, first, true);
+  await world.notify("REFUND", first);
+  assert.deepEqual(await world.has(fresh), ["none", 0]);
+  assert.deepEqual(await world.has(buyer), ["none", 0]);
+  const renewal = await world.period(buyer, "p2", { purchaseDate: world.started + 1000 });
+  await world.notify("DID_RENEW", renewal);
+  assert.deepEqual(await world.has(fresh), ["plus", 1]);
+  await world.notify("REFUND", renewal);
+  assert.deepEqual(await world.has(fresh), ["none", 0]);
+});
+
+test("subscribing again from another account is that account's, whatever was moved before", async () => {
+  const world = await subscriptionWorld();
+  const [buyer, mover, again] = [await world.join(), await world.join(), await world.join()];
+  const first = await world.period(buyer, "p1", { expiresDate: world.started + 30_000 + DAY });
+  await world.verify(buyer, first);
+  await world.verify(mover, first, true);
+  // The App Store keeps the original transaction id for a later subscription; the account id is the new buyer's.
+  const later = await world.period(again, "p9", { purchaseDate: world.started + 1000 });
+  assert.equal((await world.verify(mover, later)).status, 403);
+  assert.equal((await world.verify(again, later)).data.status, "verified");
+  assert.deepEqual(await world.has(again), ["plus", 1]);
 });

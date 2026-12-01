@@ -1,4 +1,4 @@
-import type { PurgeOutcome, AgeGroup, AppleLinkResult, CloudSave, D1Database, Draw, EventJoinResult, EventRecord, EventStartResult, EventTeamView, Gift, JoinRequestAnswerResult, JoinRequestRequestResult, JoinRequestView, ProductDefinition, Store, User, VerifiedTransaction } from "./types.ts";
+import type { PurgeOutcome, AgeGroup, AppleLinkResult, CloudSave, D1Database, Draw, EventJoinResult, EventRecord, EventStartResult, EventTeamView, Gift, JoinRequestAnswerResult, JoinRequestRequestResult, JoinRequestView, ProductDefinition, Store, SubscriptionMove, SubscriptionOwner, SubscriptionRef, User, VerifiedTransaction } from "./types.ts";
 import { randomToken } from "./crypto.ts";
 
 const nowIso = (): string => new Date().toISOString();
@@ -204,14 +204,20 @@ export class D1Store implements Store {
     return granted;
   }
 
-  async recordPlanPeriod(userId: string, plan: string, periodStart: string, periodEnd: string, pulls: number, transactionId: string): Promise<void> {
-    // The refund check is part of each statement, so a refund that lands between the caller's check and this write still wins.
-    const notRefunded = "WHERE NOT EXISTS (SELECT 1 FROM revoked_transactions WHERE transaction_id = ?)";
+  async recordPlanPeriod(userId: string, plan: string, periodStart: string, periodEnd: string, pulls: number, transactionId: string, subscription?: SubscriptionRef): Promise<void> {
+    // The checks are part of each statement, so a refund or a move that lands between the caller's check and this write still wins.
+    const notRefunded = "NOT EXISTS (SELECT 1 FROM revoked_transactions WHERE transaction_id = ?)";
+    // An account the subscription has been moved away from gets nothing more from it. (Without a subscription, NULL matches no row.)
+    const notMovedAway = "NOT EXISTS (SELECT 1 FROM subscription_owners WHERE original_transaction_id = ? AND app_account_token = ? AND user_id <> ?)";
+    // A period already under way when the subscription moved has had its 木札, even if the account that got it is gone.
+    const notMovedPeriod = "NOT EXISTS (SELECT 1 FROM subscription_owners WHERE original_transaction_id = ? AND moved_period_start >= ?)";
+    const original = subscription?.originalTransactionId ?? null;
+    const owner = [original, subscription?.appAccountToken ?? null, userId];
     const statements = [
-      this.db.prepare(`INSERT OR IGNORE INTO entitlements (user_id, plan, period_start, period_end, tickets_granted_period) SELECT ?, ?, ?, ?, ? ${notRefunded}`)
-        .bind(userId, plan, periodStart, periodEnd, pulls, transactionId),
-      ...(pulls > 0 ? [this.db.prepare(`INSERT OR IGNORE INTO gacha_wallet_ledger (id, user_id, currency, delta, reason, ref, created_at) SELECT ?, ?, 'paid', ?, 'plan_monthly', ?, ? ${notRefunded}`)
-        .bind(`plan:${transactionId}`, userId, pulls, transactionId, nowIso(), transactionId)] : []),
+      this.db.prepare(`INSERT OR IGNORE INTO entitlements (user_id, plan, period_start, period_end, tickets_granted_period) SELECT ?, ?, ?, ?, ? WHERE ${notRefunded} AND ${notMovedAway}`)
+        .bind(userId, plan, periodStart, periodEnd, pulls, transactionId, ...owner),
+      ...(pulls > 0 ? [this.db.prepare(`INSERT OR IGNORE INTO gacha_wallet_ledger (id, user_id, currency, delta, reason, ref, created_at) SELECT ?, ?, 'paid', ?, 'plan_monthly', ?, ? WHERE ${notRefunded} AND ${notMovedAway} AND ${notMovedPeriod}`)
+        .bind(`plan:${transactionId}`, userId, pulls, transactionId, nowIso(), transactionId, ...owner, original, periodStart)] : []),
     ];
     await this.db.batch(statements);
   }
@@ -222,7 +228,45 @@ export class D1Store implements Store {
     return row?.plan ?? null;
   }
 
-  async revokePurchase(transactionId: string, paidPulls = 0, plan?: { name: string; periodStart: string }): Promise<void> {
+  async subscriptionOwner(originalTransactionId: string): Promise<SubscriptionOwner | null> {
+    const row = await this.db.prepare("SELECT app_account_token, user_id, moved_period_start FROM subscription_owners WHERE original_transaction_id = ?")
+      .bind(originalTransactionId).first<{ app_account_token: string; user_id: string; moved_period_start: string }>();
+    return row ? { appAccountToken: row.app_account_token, userId: row.user_id, movedPeriodStart: row.moved_period_start } : null;
+  }
+
+  async moveSubscription(move: SubscriptionMove): Promise<boolean> {
+    // A return to the account that bought it is not counted, so someone else moving it cannot lock the buyer out.
+    const countedAt = move.userId === move.appAccountToken ? null : move.now;
+    // Repeating a move that has already happened (same account, same subscription) is neither counted nor refused.
+    const changesOwner = "(subscription_owners.user_id <> excluded.user_id OR subscription_owners.app_account_token <> excluded.app_account_token)";
+    const counted = `excluded.last_move_at IS NOT NULL AND ${changesOwner}`;
+    const results = await this.db.batch([
+      // The limit is part of the write, so two restores at once cannot both slip under it. The update reads the old row's values.
+      this.db.prepare(`INSERT INTO subscription_owners (original_transaction_id, app_account_token, user_id, previous_user_id, moved_period_start, last_move_at, earlier_move_at)
+        SELECT ?, ?, ?, ?, ?, ?, NULL WHERE NOT EXISTS (SELECT 1 FROM revoked_transactions WHERE transaction_id = ?)
+        ON CONFLICT (original_transaction_id) DO UPDATE SET
+          previous_user_id = CASE WHEN subscription_owners.app_account_token = excluded.app_account_token THEN subscription_owners.user_id ELSE excluded.app_account_token END,
+          app_account_token = excluded.app_account_token,
+          user_id = excluded.user_id,
+          moved_period_start = MAX(subscription_owners.moved_period_start, excluded.moved_period_start),
+          earlier_move_at = CASE WHEN ${counted} THEN subscription_owners.last_move_at ELSE subscription_owners.earlier_move_at END,
+          last_move_at = CASE WHEN ${counted} THEN excluded.last_move_at ELSE subscription_owners.last_move_at END
+        WHERE NOT (${counted}) OR subscription_owners.earlier_move_at IS NULL OR subscription_owners.earlier_move_at <= ?`)
+        .bind(move.originalTransactionId, move.appAccountToken, move.userId, move.appAccountToken, move.periodStart, countedAt, move.transactionId, move.limitSince),
+      // A renewal arrives shortly before its period begins: one the previous account already has is not given a second time.
+      this.db.prepare(`UPDATE subscription_owners SET moved_period_start = MAX(moved_period_start,
+          COALESCE((SELECT MAX(period_start) FROM entitlements WHERE user_id = subscription_owners.previous_user_id AND plan = ?), moved_period_start))
+        WHERE original_transaction_id = ? AND previous_user_id <> user_id AND changes() = 1`)
+        .bind(move.plan, move.originalTransactionId),
+      // Only one account has the plan at a time.
+      this.db.prepare(`DELETE FROM entitlements WHERE plan = ? AND period_end > ?
+        AND user_id = (SELECT previous_user_id FROM subscription_owners WHERE original_transaction_id = ? AND previous_user_id <> user_id) AND changes() = 1`)
+        .bind(move.plan, move.now, move.originalTransactionId)
+    ]);
+    return (results[0]?.meta?.changes ?? 0) > 0;
+  }
+
+  async revokePurchase(transactionId: string, paidPulls = 0, plan?: { name: string; periodStart: string; originalTransactionId?: string }): Promise<void> {
     const now = nowIso();
     const statements = [
       // Remembered even when the purchase has not been seen yet, so a purchase that arrives later is not credited.
@@ -239,10 +283,12 @@ export class D1Store implements Store {
           .bind(paidPulls, paidPulls, paidPulls, paidPulls, now, transactionId)
       );
     } else if (plan) {
-      // A refunded plan period ends now, and its monthly pull is taken back if it is still unspent.
+      // A refunded plan period ends now, for the account that bought it and for one it was moved to. Its monthly pull is
+      // taken back, if still unspent, from the account that received it.
       statements.push(
-        this.db.prepare("UPDATE entitlements SET period_end = ? WHERE plan = ? AND period_start = ? AND period_end > ? AND user_id = (SELECT user_id FROM purchases WHERE apple_transaction_id = ?)")
-          .bind(now, plan.name, plan.periodStart, now, transactionId),
+        this.db.prepare(`UPDATE entitlements SET period_end = ? WHERE plan = ? AND period_start = ? AND period_end > ?
+          AND user_id IN (SELECT user_id FROM purchases WHERE apple_transaction_id = ? UNION SELECT user_id FROM subscription_owners WHERE original_transaction_id = ?)`)
+          .bind(now, plan.name, plan.periodStart, now, transactionId, plan.originalTransactionId ?? null),
         this.db.prepare(`INSERT OR IGNORE INTO refund_events (transaction_id, user_id, pulls, taken, debt, debt_applied, created_at)
           SELECT p.apple_transaction_id, p.user_id, l.delta, MIN(l.delta, w.paid_balance), l.delta - MIN(l.delta, w.paid_balance), 1, ?
           FROM purchases p JOIN gacha_wallet w ON w.user_id = p.user_id

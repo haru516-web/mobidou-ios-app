@@ -90,6 +90,30 @@ export interface VerifiedTransaction {
   environment?: string;
 }
 
+/** Where a subscription that a restore has moved to another account now is. */
+export interface SubscriptionOwner {
+  /** The account id written into the subscription's transactions; the record applies to those transactions. */
+  appAccountToken: string;
+  userId: string;
+  /** Billing periods that began at or before this get no monthly 木札 again. */
+  movedPeriodStart: string;
+}
+
+/** Which subscription a billing period belongs to. */
+export interface SubscriptionRef { originalTransactionId: string; appAccountToken: string }
+
+export interface SubscriptionMove extends SubscriptionRef {
+  /** The account the subscription is moved to. */
+  userId: string;
+  plan: string;
+  /** The billing period shown by the restore. */
+  periodStart: string;
+  transactionId: string;
+  now: string;
+  /** A counted move is refused when the one before the latest is later than this. */
+  limitSince: string;
+}
+
 export interface Draw {
   petId: string;
   kind: "free" | "paid";
@@ -197,11 +221,15 @@ export interface Store {
   grantMonthlyTickets(userId: string, plan: string, periodStart: string, periodEnd: string, amount: number): Promise<boolean>;
   recordPurchase(userId: string, transaction: VerifiedTransaction, product: ProductDefinition): Promise<boolean>;
   /** One billing period of a plan: remember it and credit that period's gacha 木札 once. Safe to repeat. */
-  recordPlanPeriod(userId: string, plan: string, periodStart: string, periodEnd: string, pulls: number, transactionId: string): Promise<void>;
+  recordPlanPeriod(userId: string, plan: string, periodStart: string, periodEnd: string, pulls: number, transactionId: string, subscription?: SubscriptionRef): Promise<void>;
+  /** The record of a subscription that has been moved, or null for one that never was. */
+  subscriptionOwner(originalTransactionId: string): Promise<SubscriptionOwner | null>;
+  /** Give a subscription to another account: the one that had it loses the plan, not its 木札. False when the limit (or a refund) refuses it. */
+  moveSubscription(move: SubscriptionMove): Promise<boolean>;
   /** The plan whose billing period covers `at`, or null. */
   activePlan(userId: string, at: string): Promise<string | null>;
   /** Apple refunded this purchase: take back its unspent tickets and record the spent part as a debt. Safe to repeat. */
-  revokePurchase(transactionId: string, paidPulls?: number, plan?: { name: string; periodStart: string }): Promise<void>;
+  revokePurchase(transactionId: string, paidPulls?: number, plan?: { name: string; periodStart: string; originalTransactionId?: string }): Promise<void>;
   refundShortfalls(userId: string, since: string): Promise<number>;
   wallet(userId: string): Promise<{ paid: number; free: number; paidPulls: number; refundDebt: number }>;
   ownedPets(userId: string): Promise<Record<string, number>>;
